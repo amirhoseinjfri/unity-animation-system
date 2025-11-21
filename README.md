@@ -57,4 +57,4 @@ Apache License 2.0
 
 ---
 
-*Made with ❤️ by Amirhossein Jafari Barani*
+*Made with ❤️ by Me and AI*
