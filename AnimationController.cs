@@ -1,90 +1,132 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 
 /// <summary>
-/// A robust, production-grade Animation Controller.
-/// Features: Pooling, Hashing, Layer Queuing, Interrupts, and Identity-Safe Coroutine Management.
+/// Production-grade Animator wrapper supporting state hashing, per-layer queuing,
+/// interrupts, layer weight fading, and re-entrancy-safe callbacks with zero runtime GC allocations.
 /// </summary>
 [RequireComponent(typeof(Animator))]
 public sealed class AnimationController : MonoBehaviour
 {
-    private Animator _animator;
-
-    [Tooltip("Default fade duration for looping animations.")]
+    [Tooltip("Default fade duration when returning to a previous looping animation.")]
+    [Min(0f)]
     [SerializeField] private float defaultLoopFadeInDuration = 0.2f;
 
-    [Tooltip("Default fade-in duration for layer weights.")]
+    [Tooltip("Default fade-in duration for non-base layer weights.")]
+    [Min(0f)]
     [SerializeField] private float defaultLayerFadeInDuration = 0.1f;
 
-    private static readonly Dictionary<string, int> StateHashCache = new Dictionary<string, int>(StringComparer.Ordinal);
-    private static readonly Dictionary<string, int> ParamHashCache = new Dictionary<string, int>(StringComparer.Ordinal);
-    private static readonly Stack<AnimationRequest> RequestPool = new Stack<AnimationRequest>();
-    private readonly Dictionary<int, LinkedList<AnimationRequest>> _layerQueues = new Dictionary<int, LinkedList<AnimationRequest>>();
-    private readonly Dictionary<int, Coroutine> _layerPlaybackCoroutines = new Dictionary<int, Coroutine>();
-    private readonly Dictionary<int, Coroutine> _layerFadeInCoroutines = new Dictionary<int, Coroutine>();
-    private readonly Dictionary<int, Coroutine> _layerFadeOutCoroutines = new Dictionary<int, Coroutine>();
-    private readonly Dictionary<int, AnimationRequest> _activeRequests = new Dictionary<int, AnimationRequest>();
-    private readonly Dictionary<int, AnimationRequest> _lastLoopedStateByLayer = new Dictionary<int, AnimationRequest>();
-    private readonly HashSet<int> _lockedLayers = new HashSet<int>();
-    private readonly AnimatorClipInfo[] _clipInfoBuffer = new AnimatorClipInfo[1];
+    [Tooltip("Default fade-out duration for non-base layer weights when a layer becomes idle.")]
+    [Min(0f)]
+    [SerializeField] private float defaultLayerFadeOutDuration = 0.2f;
 
-    private class AnimationRequest
+    private const float EntryTimeoutBuffer = 0.5f;
+    private const float MinEntryTimeout = 1.0f;
+
+    private static readonly Dictionary<string, int> HashCache = new Dictionary<string, int>(StringComparer.Ordinal);
+
+    private Animator _animator;
+    private LayerChannel[] _layers = Array.Empty<LayerChannel>();
+
+    private enum LayerPhase
+    {
+        Idle,
+        Entering,
+        Playing
+    }
+
+    private struct AnimationRequest
     {
         public int StateHash;
         public string StateName;
+        public float FadeDuration;
         public bool Loop;
         public bool ReturnToPrevious;
-        public float FadeDuration;
         public bool LockLayer;
         public Action OnComplete;
+    }
 
-        public void Reset()
+    private sealed class LayerChannel
+    {
+        public readonly List<AnimationRequest> Queue = new List<AnimationRequest>(4);
+        public AnimationRequest ActiveRequest;
+        public AnimationRequest LastLoopRequest;
+        public bool HasLastLoop;
+
+        public LayerPhase Phase;
+        public bool IsLocked;
+        public int StartFrame;
+        public float StateElapsed;
+        public int Version;
+
+        public bool IsFadingWeight;
+        public float FadeStartWeight;
+        public float FadeTargetWeight;
+        public float FadeElapsed;
+        public float FadeDuration;
+
+        public void ResetAll()
         {
-            StateHash = 0;
-            StateName = null;
-            Loop = false;
-            ReturnToPrevious = false;
-            FadeDuration = 0f;
-            LockLayer = false;
-            OnComplete = null;
+            Version++;
+            Queue.Clear();
+            ActiveRequest = default;
+            LastLoopRequest = default;
+            HasLastLoop = false;
+            Phase = LayerPhase.Idle;
+            IsLocked = false;
+            StartFrame = -1;
+            StateElapsed = 0f;
+            IsFadingWeight = false;
         }
+    }
+
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+    private static void ResetStaticState()
+    {
+        HashCache.Clear();
     }
 
     private void Awake()
     {
-        _animator = GetComponent<Animator>();
+        EnsureInitialized();
     }
 
     private void OnDisable()
     {
-        StopAllCoroutines();
-        
-        _layerPlaybackCoroutines.Clear();
-        _layerFadeInCoroutines.Clear();
-        _layerFadeOutCoroutines.Clear();
-        _activeRequests.Clear();
-        _lockedLayers.Clear();
-
-        foreach (var queue in _layerQueues.Values)
+        for (int i = 0; i < _layers.Length; i++)
         {
-            foreach (var request in queue) ReleaseRequest(request);
+            _layers[i].ResetAll();
         }
-        _layerQueues.Clear();
-
-        foreach (var request in _lastLoopedStateByLayer.Values) ReleaseRequest(request);
-        _lastLoopedStateByLayer.Clear();
     }
 
-    public bool IsLayerLocked(int layer) => _lockedLayers.Contains(layer);
-    public bool IsLayerPlaying(int layer) => _layerPlaybackCoroutines.ContainsKey(layer);
+    private void Update()
+    {
+        if (!IsValidForExecution()) return;
+
+        EnsureLayersMatchAnimator();
+
+        float dt = Time.deltaTime;
+        for (int layer = 0; layer < _layers.Length; layer++)
+        {
+            var channel = _layers[layer];
+            UpdateWeightFade(layer, channel, dt);
+            UpdatePlayback(layer, channel, dt);
+        }
+    }
+
+    // --- QUERIES ---
+
+    public bool IsLayerLocked(int layer) => IsValidLayer(layer) && _layers[layer].IsLocked;
+    public bool IsLayerPlaying(int layer) => IsValidLayer(layer) && _layers[layer].Phase != LayerPhase.Idle;
 
     public int GetActiveStateHash(int layer)
     {
-        if (!IsValidLayer(layer) || !IsValidForExecution()) return 0;
+        if (!IsValidForExecution() || !IsValidLayer(layer)) return 0;
         return _animator.GetCurrentAnimatorStateInfo(layer).shortNameHash;
     }
+
+    // --- PLAYBACK ---
 
     public void Play(string stateName, int layer = 0, float fadeDuration = 0.1f,
                      bool loop = false, bool returnToPrevious = false,
@@ -95,11 +137,11 @@ public sealed class AnimationController : MonoBehaviour
             Debug.LogWarning("[AnimationController] Play called with null or empty state name.", this);
             return;
         }
-        if (!IsValidLayer(layer) || !IsValidForExecution()) return;
-        if (IsLayerLocked(layer)) return;
+
+        if (!IsValidForExecution() || !IsValidLayer(layer)) return;
+        if (_layers[layer].IsLocked) return;
 
         KillLayerActivity(layer);
-        
         Queue(stateName, layer, fadeDuration, loop, returnToPrevious, lockLayer, onComplete);
     }
 
@@ -112,273 +154,290 @@ public sealed class AnimationController : MonoBehaviour
             Debug.LogWarning("[AnimationController] Queue called with null or empty state name.", this);
             return;
         }
-        if (!IsValidLayer(layer) || !IsValidForExecution()) return;
 
-        var request = CreateRequest(stateName, fadeDuration, loop, returnToPrevious, lockLayer, onComplete);
+        if (!IsValidForExecution() || !IsValidLayer(layer)) return;
 
-        if (loop)
+        var request = new AnimationRequest
         {
-            if (_lastLoopedStateByLayer.TryGetValue(layer, out var oldReq)) ReleaseRequest(oldReq);
-            _lastLoopedStateByLayer[layer] = CreateRequest(stateName, defaultLoopFadeInDuration, true, false, false, null);
-        }
+            StateHash = GetHash(stateName),
+            StateName = stateName,
+            FadeDuration = Mathf.Max(0f, fadeDuration),
+            Loop = loop,
+            ReturnToPrevious = returnToPrevious,
+            LockLayer = lockLayer,
+            OnComplete = onComplete
+        };
 
-        GetOrCreateQueue(layer).AddLast(request);
+        _layers[layer].Queue.Add(request);
         StartNext(layer);
     }
 
     public void InterruptLayer(int layer, float fadeOutDuration = 0.2f, bool force = false)
     {
-        if (!IsValidLayer(layer) || !IsValidForExecution()) return;
-        if (_lockedLayers.Contains(layer) && !force) return;
+        if (!IsValidForExecution() || !IsValidLayer(layer)) return;
 
-        if (force) _lockedLayers.Remove(layer);
+        var channel = _layers[layer];
+        if (channel.IsLocked && !force) return;
 
         KillLayerActivity(layer);
+        channel.HasLastLoop = false;
+        channel.LastLoopRequest = default;
 
-        if (_lastLoopedStateByLayer.TryGetValue(layer, out var loopReq))
-        {
-            ReleaseRequest(loopReq);
-            _lastLoopedStateByLayer.Remove(layer);
-        }
-
-        if (fadeOutDuration > 0 && _animator.GetLayerWeight(layer) > 0)
-        {
-            StopLayerCoroutine(_layerFadeOutCoroutines, layer);
-            _layerFadeOutCoroutines[layer] = StartCoroutine(FadeLayerWeightRoutine(layer, 0f, fadeOutDuration));
-        }
-        else
-        {
-            SetLayerWeightSafe(layer, 0f);
-        }
+        StartWeightFade(layer, channel, 0f, fadeOutDuration);
     }
 
     // --- PARAMETERS ---
-    public void SetFloat(string param, float value) { if (IsValidForExecution()) _animator.SetFloat(GetParamHash(param), value); }
-    public void SetBool(string param, bool value) { if (IsValidForExecution()) _animator.SetBool(GetParamHash(param), value); }
-    public void SetInt(string param, int value) { if (IsValidForExecution()) _animator.SetInteger(GetParamHash(param), value); }
-    public void SetTrigger(string param) { if (IsValidForExecution()) _animator.SetTrigger(GetParamHash(param)); }
+
+    public void SetFloat(string param, float value)
+    {
+        if (IsValidForExecution() && !string.IsNullOrEmpty(param))
+            _animator.SetFloat(GetHash(param), value);
+    }
+
+    public void SetBool(string param, bool value)
+    {
+        if (IsValidForExecution() && !string.IsNullOrEmpty(param))
+            _animator.SetBool(GetHash(param), value);
+    }
+
+    public void SetInt(string param, int value)
+    {
+        if (IsValidForExecution() && !string.IsNullOrEmpty(param))
+            _animator.SetInteger(GetHash(param), value);
+    }
+
+    public void SetTrigger(string param)
+    {
+        if (IsValidForExecution() && !string.IsNullOrEmpty(param))
+            _animator.SetTrigger(GetHash(param));
+    }
+
+    // --- INTERNAL ENGINE ---
 
     private void StartNext(int layer)
     {
-        if (!IsValidForExecution() || _layerPlaybackCoroutines.ContainsKey(layer)) return;
+        if (!IsValidForExecution()) return;
 
-        var queue = GetOrCreateQueue(layer);
-        if (queue.Count == 0) 
+        var channel = _layers[layer];
+        if (channel.Phase != LayerPhase.Idle) return;
+
+        while (channel.Queue.Count > 0)
         {
-            _layerQueues.Remove(layer);
+            var req = channel.Queue[0];
+            channel.Queue.RemoveAt(0);
+
+            if (!_animator.HasState(layer, req.StateHash))
+            {
+                Debug.LogError($"[AnimationController] State '{req.StateName}' not found on layer {layer}.", this);
+                int version = ++channel.Version;
+                req.OnComplete?.Invoke();
+                if (channel.Version != version || !IsValidForExecution()) return;
+                continue;
+            }
+
+            if (req.Loop)
+            {
+                channel.LastLoopRequest = new AnimationRequest
+                {
+                    StateHash = req.StateHash,
+                    StateName = req.StateName,
+                    FadeDuration = defaultLoopFadeInDuration,
+                    Loop = true
+                };
+                channel.HasLastLoop = true;
+            }
+
+            channel.ActiveRequest = req;
+            channel.Phase = LayerPhase.Entering;
+            channel.IsLocked = req.LockLayer;
+            channel.StartFrame = Time.frameCount;
+            channel.StateElapsed = 0f;
+            channel.Version++;
+
+            StartWeightFade(layer, channel, 1f, defaultLayerFadeInDuration);
+            _animator.CrossFadeInFixedTime(req.StateHash, req.FadeDuration, layer, 0f);
+            return;
+        }
+    }
+
+    private void UpdatePlayback(int layer, LayerChannel channel, float dt)
+    {
+        if (channel.Phase == LayerPhase.Idle) return;
+
+        // Wait one frame so the Animator evaluates CrossFadeInFixedTime before we inspect state info.
+        if (Time.frameCount == channel.StartFrame) return;
+
+        var req = channel.ActiveRequest;
+        bool inTransition = _animator.IsInTransition(layer);
+        var currentInfo = _animator.GetCurrentAnimatorStateInfo(layer);
+
+        if (channel.Phase == LayerPhase.Entering)
+        {
+            if (!inTransition && MatchesHash(currentInfo, req.StateHash))
+            {
+                if (req.Loop)
+                {
+                    CompleteActiveRequest(layer, channel);
+                    return;
+                }
+
+                channel.Phase = LayerPhase.Playing;
+                // Fall through so ultra-short clips that already reached >= 1.0 finish without a 1-frame delay.
+            }
+            else
+            {
+                if (_animator.speed > 0f)
+                {
+                    channel.StateElapsed += dt;
+                    float timeout = Mathf.Max(req.FadeDuration + EntryTimeoutBuffer, MinEntryTimeout);
+                    if (channel.StateElapsed >= timeout)
+                    {
+                        Debug.LogWarning($"[AnimationController] Timed out waiting to enter state '{req.StateName}' on layer {layer}.", this);
+                        CompleteActiveRequest(layer, channel);
+                    }
+                }
+                return;
+            }
+        }
+
+        // LayerPhase.Playing (non-looping clips)
+        if (!MatchesHash(currentInfo, req.StateHash))
+        {
+            // An Animator transition moved the layer out of this state.
+            CompleteActiveRequest(layer, channel);
             return;
         }
 
-        var req = queue.First.Value;
-        queue.RemoveFirst();
-        
-        _activeRequests[layer] = req;
-        _layerPlaybackCoroutines[layer] = StartCoroutine(PlayRoutine(req, layer));
+        if (!inTransition && currentInfo.normalizedTime >= 1f)
+        {
+            CompleteActiveRequest(layer, channel);
+        }
+    }
+
+    private void CompleteActiveRequest(int layer, LayerChannel channel)
+    {
+        var completed = channel.ActiveRequest;
+
+        channel.ActiveRequest = default;
+        channel.Phase = LayerPhase.Idle;
+        channel.IsLocked = false;
+        int version = ++channel.Version;
+
+        completed.OnComplete?.Invoke();
+
+        // Abort post-completion logic if the callback triggered Play, Queue, InterruptLayer, or OnDisable.
+        if (channel.Version != version || !IsValidForExecution()) return;
+
+        if (!completed.Loop)
+        {
+            if (completed.ReturnToPrevious && channel.HasLastLoop)
+            {
+                channel.Queue.Insert(0, channel.LastLoopRequest);
+            }
+            else if (channel.Queue.Count == 0)
+            {
+                StartWeightFade(layer, channel, 0f, defaultLayerFadeOutDuration);
+            }
+        }
+
+        StartNext(layer);
     }
 
     private void KillLayerActivity(int layer)
     {
-        StopLayerCoroutine(_layerPlaybackCoroutines, layer);
-        StopLayerCoroutine(_layerFadeInCoroutines, layer);
-        StopLayerCoroutine(_layerFadeOutCoroutines, layer);
-        d
-        _activeRequests.Remove(layer);
-        
-        ClearQueueAndReleaseRequests(layer);
+        var channel = _layers[layer];
+        channel.Version++;
+        channel.Queue.Clear();
+        channel.ActiveRequest = default;
+        channel.Phase = LayerPhase.Idle;
+        channel.IsLocked = false;
+        channel.IsFadingWeight = false;
     }
 
-    private IEnumerator PlayRoutine(AnimationRequest req, int layer)
+    private void StartWeightFade(int layer, LayerChannel channel, float targetWeight, float duration)
     {
-        try
+        // Unity ignores SetLayerWeight on Base Layer (0).
+        if (layer == 0) return;
+
+        float currentWeight = _animator.GetLayerWeight(layer);
+        if (duration <= 0f || Mathf.Approximately(currentWeight, targetWeight))
         {
-#if UNITY_EDITOR
-            if (!_animator.HasState(layer, req.StateHash))
-            {
-                Debug.LogError($"[AnimationController] State '{req.StateName}' not found on layer {layer}.", this);
-                req.OnComplete?.Invoke();
-                yield break;
-            }
-#endif
-            if (req.LockLayer) _lockedLayers.Add(layer);
-            
-            StopLayerCoroutine(_layerFadeOutCoroutines, layer);
-            StopLayerCoroutine(_layerFadeInCoroutines, layer);
-            
-            _layerFadeInCoroutines[layer] = StartCoroutine(FadeLayerWeightRoutine(layer, 1f, defaultLayerFadeInDuration));
-
-            CrossFadeSafe(req.StateHash, req.FadeDuration, layer);
-
-            if (req.FadeDuration > 0)
-                yield return new WaitForSeconds(req.FadeDuration);
-
-            if (!IsValidForExecution()) yield break;
-
-            if (req.Loop)
-            {
-                req.OnComplete?.Invoke();
-                yield break;
-            }
-
-            float clipLength = 0f;
-            yield return StartCoroutine(GetClipLengthRoutine(layer, req.StateHash, len => clipLength = len));
-
-            if (clipLength <= 0f)
-            {
-                req.OnComplete?.Invoke();
-                yield break;
-            }
-
-            float waitTime = Mathf.Max(0f, clipLength - req.FadeDuration);
-            if (waitTime > 0) yield return new WaitForSeconds(waitTime);
-
-            if (!IsValidForExecution()) yield break;
-
-            req.OnComplete?.Invoke();
-
-            // Return To Previous
-            if (req.ReturnToPrevious && _lastLoopedStateByLayer.TryGetValue(layer, out var lastReq))
-            {
-                var returnRequest = CreateRequest(lastReq.StateName, lastReq.FadeDuration, lastReq.Loop, false, false, null);
-                GetOrCreateQueue(layer).AddFirst(returnRequest);
-            }
-            else if (GetOrCreateQueue(layer).Count == 0)
-            {
-                StopLayerCoroutine(_layerFadeOutCoroutines, layer);
-                _layerFadeOutCoroutines[layer] = StartCoroutine(FadeLayerWeightRoutine(layer, 0f, 0.2f));
-            }
+            _animator.SetLayerWeight(layer, targetWeight);
+            channel.IsFadingWeight = false;
+            return;
         }
-        finally
-        {
-            _lockedLayers.Remove(layer);
-            if (_activeRequests.TryGetValue(layer, out var activeReq) && activeReq == req)
-            {
-                _activeRequests.Remove(layer);
-                _layerPlaybackCoroutines.Remove(layer);
-            }
-            
-            ReleaseRequest(req);
-            StartNext(layer);
-        }
+
+        channel.FadeStartWeight = currentWeight;
+        channel.FadeTargetWeight = targetWeight;
+        channel.FadeElapsed = 0f;
+        channel.FadeDuration = duration;
+        channel.IsFadingWeight = true;
     }
 
-    private IEnumerator GetClipLengthRoutine(int layer, int targetStateHash, Action<float> callback)
+    private void UpdateWeightFade(int layer, LayerChannel channel, float dt)
     {
-        const float TIMEOUT = 1.0f;
-        float elapsed = 0f;
+        if (!channel.IsFadingWeight || layer == 0) return;
 
-        yield return null; 
+        channel.FadeElapsed += dt;
+        float t = Mathf.Clamp01(channel.FadeElapsed / channel.FadeDuration);
+        _animator.SetLayerWeight(layer, Mathf.Lerp(channel.FadeStartWeight, channel.FadeTargetWeight, t));
 
-        while (elapsed < TIMEOUT)
+        if (t >= 1f)
         {
-            if (!IsValidForExecution()) { callback(0f); yield break; }
-
-            var stateInfo = _animator.GetCurrentAnimatorStateInfo(layer);
-            
-            if (stateInfo.shortNameHash == targetStateHash && !_animator.IsInTransition(layer))
-            {
-                int count = _animator.GetCurrentAnimatorClipInfo(layer, _clipInfoBuffer);
-                if (count > 0 && _clipInfoBuffer[0].clip != null)
-                {
-                    float globalSpeed = _animator.speed;
-                    float stateSpeed = stateInfo.speed;
-                    float finalSpeed = Mathf.Abs(stateSpeed * globalSpeed);
-
-                    if (finalSpeed < 0.001f) finalSpeed = 1f;
-
-                    callback(_clipInfoBuffer[0].clip.length / finalSpeed);
-                    yield break;
-                }
-            }
-            elapsed += Time.deltaTime;
-            yield return null;
+            channel.IsFadingWeight = false;
         }
-        
-        callback(0f);
-    }
-
-    private IEnumerator FadeLayerWeightRoutine(int layer, float targetWeight, float duration)
-    {
-        float startWeight = _animator.GetLayerWeight(layer);
-        
-        if (Mathf.Approximately(startWeight, targetWeight))
-            yield break;
-
-        float t = 0f;
-        while (t < duration)
-        {
-            if (!IsValidForExecution()) yield break;
-            t += Time.deltaTime;
-            SetLayerWeightSafe(layer, Mathf.Lerp(startWeight, targetWeight, t / duration));
-            yield return null;
-        }
-        SetLayerWeightSafe(layer, targetWeight);
     }
 
     // --- HELPERS ---
-    private bool IsValidForExecution() => isActiveAndEnabled && _animator != null && _animator.enabled;
+
+    private void EnsureInitialized()
+    {
+        if (_animator == null) _animator = GetComponent<Animator>();
+        EnsureLayersMatchAnimator();
+    }
+
+    private void EnsureLayersMatchAnimator()
+    {
+        if (_animator == null) return;
+
+        int layerCount = _animator.layerCount;
+        if (_layers.Length == layerCount) return;
+
+        var resized = new LayerChannel[layerCount];
+        for (int i = 0; i < layerCount; i++)
+        {
+            resized[i] = i < _layers.Length ? _layers[i] : new LayerChannel();
+        }
+        _layers = resized;
+    }
+
+    private bool IsValidForExecution()
+    {
+        if (!isActiveAndEnabled) return false;
+        EnsureInitialized();
+        return _animator != null && _animator.enabled && _animator.runtimeAnimatorController != null;
+    }
 
     private bool IsValidLayer(int layer)
     {
-        if (_animator != null && layer >= 0 && layer < _animator.layerCount) return true;
+        EnsureInitialized();
+        if (_animator != null && layer >= 0 && layer < _layers.Length) return true;
         Debug.LogWarning($"[AnimationController] Invalid layer {layer}.", this);
         return false;
     }
 
-    private void StopLayerCoroutine(Dictionary<int, Coroutine> dict, int layer)
+    private static bool MatchesHash(in AnimatorStateInfo stateInfo, int targetHash)
     {
-        if (dict.TryGetValue(layer, out var c) && c != null) StopCoroutine(c);
-        dict.Remove(layer);
+        return stateInfo.shortNameHash == targetHash || stateInfo.fullPathHash == targetHash;
     }
 
-    private void ClearQueueAndReleaseRequests(int layer)
+    private static int GetHash(string name)
     {
-        if (_layerQueues.TryGetValue(layer, out var q))
+        if (!HashCache.TryGetValue(name, out int hash))
         {
-            foreach (var r in q) ReleaseRequest(r);
-            q.Clear();
-            _layerQueues.Remove(layer);
+            hash = Animator.StringToHash(name);
+            HashCache[name] = hash;
         }
-    }
-
-    private LinkedList<AnimationRequest> GetOrCreateQueue(int layer)
-    {
-        if (!_layerQueues.TryGetValue(layer, out var q)) _layerQueues[layer] = q = new LinkedList<AnimationRequest>();
-        return q;
-    }
-
-    private void SetLayerWeightSafe(int layer, float weight) { if (IsValidForExecution()) _animator.SetLayerWeight(layer, weight); }
-    private void CrossFadeSafe(int hash, float dur, int layer) { if (IsValidForExecution()) _animator.CrossFadeInFixedTime(hash, dur, layer, 0f); }
-
-    // --- POOLING ---
-    private static AnimationRequest CreateRequest(string name, float fade, bool loop, bool retPrev, bool lockL, Action onComp)
-    {
-        var req = RequestPool.Count > 0 ? RequestPool.Pop() : new AnimationRequest();
-        req.StateHash = GetStateHash(name);
-        req.StateName = name;
-        req.FadeDuration = fade;
-        req.Loop = loop;
-        req.ReturnToPrevious = retPrev;
-        req.LockLayer = lockL;
-        req.OnComplete = onComp;
-        return req;
-    }
-
-    private static void ReleaseRequest(AnimationRequest req)
-    {
-        if (req == null) return;
-        req.Reset();
-        RequestPool.Push(req);
-    }
-
-    private static int GetStateHash(string name)
-    {
-        if (!StateHashCache.TryGetValue(name, out var h)) StateHashCache[name] = h = Animator.StringToHash(name);
-        return h;
-    }
-
-    private static int GetParamHash(string name)
-    {
-        if (!ParamHashCache.TryGetValue(name, out var h)) ParamHashCache[name] = h = Animator.StringToHash(name);
-        return h;
+        return hash;
     }
 }
